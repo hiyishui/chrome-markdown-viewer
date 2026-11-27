@@ -465,7 +465,7 @@
   }
 
   function appendInline(parent, text) {
-    const pattern = /(!?)\[([^\]]*)\]\(([^\s)]+)(?:\s+"([^"]*)")?\)|`([^`]+)`|\*\*([^*]+)\*\*|__([^_]+)__|\*([^*]+)\*|_([^_]+)_|~~([^~]+)~~/g;
+    const pattern = /(!?)\[([^\]]*)\]\(([^\s)]+)(?:\s+"([^"]*)")?\)|`([^`]+)`|\*\*([^*]+)\*\*|__([^_]+)__|\*([^*]+)\*|_([^_]+)_|~~([^~]+)~~|(\\?<br[ \t]*\/?>)/gi;
     let cursor = 0;
     let match;
     while ((match = pattern.exec(text))) {
@@ -492,6 +492,12 @@
         const code = document.createElement("code");
         code.textContent = match[5];
         parent.append(code);
+      } else if (match[11] !== undefined) {
+        if (match[11].startsWith("\\")) {
+          parent.append(document.createTextNode(match[11].slice(1)));
+        } else {
+          parent.append(document.createElement("br"));
+        }
       } else {
         const content = match[6] ?? match[7] ?? match[8] ?? match[9] ?? match[10];
         const tag = match[6] || match[7] ? "strong" : match[10] ? "del" : "em";
