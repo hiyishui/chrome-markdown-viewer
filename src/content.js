@@ -5,20 +5,25 @@
   if (!/\.(md|markdown)$/.test(pathname) || !document.body) return;
   if (isGithubMarkdownPreview()) return;
 
-  const source = getDocumentText();
-  if (!source.trim()) return;
+  const isLocalFile = window.location.protocol === "file:";
+  const isTextDocument = ["text/plain", "text/markdown", "text/x-markdown"].includes(document.contentType);
+  const source = getDocumentText().replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  if (!source.trim() && !isLocalFile && !isTextDocument) return;
 
   const host = document.createElement("main");
   host.id = "markdown-viewer-root";
   const shadow = host.attachShadow({ mode: "open" });
-  shadow.append(createStylesheet(), renderMarkdown(source));
+  shadow.append(createStylesheet());
+  mountViewer();
 
   document.body.replaceChildren(host);
   document.body.style.cssText = "margin:0; min-width:320px; background:#fff;";
 
   function getDocumentText() {
     const onlyChild = document.body.children.length === 1 ? document.body.firstElementChild : null;
-    if (onlyChild?.tagName === "PRE") return onlyChild.innerText || onlyChild.textContent || "";
+    if (onlyChild?.tagName === "PRE") {
+      return (isTextDocument ? onlyChild.textContent : onlyChild.innerText || onlyChild.textContent) || "";
+    }
     return document.body.innerText || document.body.textContent || "";
   }
 
@@ -27,11 +32,163 @@
     return isRepositoryPage && Boolean(document.querySelector(".markdown-body"));
   }
 
+  function mountViewer() {
+    const fileName = getFileName();
+    const supportsOriginalSave = isLocalFile && isTextDocument;
+    let savedSource = source;
+    let revision;
+    let inspection;
+    let busy = false;
+
+    const toolbar = document.createElement("header");
+    toolbar.className = "viewer-toolbar";
+    toolbar.hidden = true;
+    const toggle = makeButton("Edit");
+    toggle.className = "primary viewer-toggle";
+    const save = makeButton("Save");
+    save.className = "primary";
+    save.hidden = true;
+    save.disabled = true;
+
+    const status = document.createElement("span");
+    status.className = "viewer-status";
+    status.setAttribute("role", "status");
+    toolbar.append(save, status);
+
+    const editor = document.createElement("textarea");
+    editor.className = "markdown-source";
+    editor.setAttribute("aria-label", "Markdown source");
+    editor.value = source;
+    editor.spellcheck = false;
+    editor.hidden = true;
+
+    let preview = renderMarkdown(source);
+    shadow.append(toggle, toolbar, editor, preview);
+
+    toggle.addEventListener("click", (event) => {
+      if (!event.isTrusted || busy) return;
+      const editing = editor.hidden;
+      editor.hidden = !editing;
+      toggle.textContent = editing ? "Preview" : "Edit";
+      if (editing) {
+        preview.hidden = true;
+        editor.focus();
+        if (supportsOriginalSave && !revision) {
+          inspectOriginal().catch((error) => {
+            if (!busy) updateSaveState(error.message);
+          });
+        }
+      } else {
+        const nextPreview = renderMarkdown(editor.value);
+        preview.replaceWith(nextPreview);
+        preview = nextPreview;
+      }
+      updateSaveState();
+    });
+
+    editor.addEventListener("input", () => updateSaveState());
+    save.addEventListener("click", (event) => {
+      if (event.isTrusted) saveOriginal();
+    });
+    window.addEventListener("keydown", (event) => {
+      if (!supportsOriginalSave || !event.isTrusted || event.defaultPrevented || !(event.metaKey || event.ctrlKey) ||
+          event.altKey || event.shiftKey || event.key.toLowerCase() !== "s") return;
+      if (editor.hidden && editor.value === savedSource) return;
+
+      event.preventDefault();
+      if (busy || event.repeat) return;
+      saveOriginal();
+    });
+
+    function updateSaveState(message = "") {
+      const dirty = editor.value !== savedSource;
+      if (dirty) window.addEventListener("beforeunload", preventDiscard);
+      else window.removeEventListener("beforeunload", preventDiscard);
+      save.hidden = !supportsOriginalSave;
+      save.disabled = busy || !dirty;
+      const draftStatus = supportsOriginalSave ? "Unsaved changes" : "Changes are only held in this tab.";
+      status.textContent = message || (dirty ? draftStatus : "");
+      toolbar.hidden = save.hidden && !status.textContent;
+    }
+
+    function setBusy(active, message) {
+      busy = active;
+      editor.readOnly = active;
+      toggle.disabled = active;
+      updateSaveState(message);
+    }
+
+    function preventDiscard(event) {
+      event.preventDefault();
+      event.returnValue = true;
+    }
+
+    async function sendToHelper(action, source) {
+      const result = await chrome.runtime.sendMessage({ type: "markdown-original", action, source, revision });
+      if (!result?.ok) throw new Error(result?.error || "The local helper did not respond.");
+      return result;
+    }
+
+    function inspectOriginal() {
+      if (!inspection) {
+        inspection = sendToHelper("inspect", savedSource)
+          .then((result) => { revision = result.revision; })
+          .finally(() => { inspection = undefined; });
+      }
+      return inspection;
+    }
+
+    async function saveOriginal() {
+      if (!supportsOriginalSave || save.disabled) return;
+      setBusy(true, "Saving…");
+
+      let message;
+      try {
+        if (!revision) await inspectOriginal();
+        const newSource = editor.value;
+        const result = await sendToHelper("save", newSource);
+        revision = result.revision;
+        savedSource = newSource;
+        message = `Saved ${fileName}`;
+      } catch (error) {
+        message = `Could not save. ${error.message}`;
+      } finally {
+        setBusy(false, message);
+      }
+    }
+  }
+
+  function makeButton(label) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    return button;
+  }
+
+  function getFileName() {
+    const name = window.location.pathname.split("/").pop();
+    try {
+      return decodeURIComponent(name);
+    } catch (_) {
+      return name;
+    }
+  }
+
   function createStylesheet() {
     const style = document.createElement("style");
     style.textContent = `
       :host { display:block; color:#24292f; background:#fff; font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
       * { box-sizing:border-box; }
+      .viewer-toolbar { position:sticky; top:0; z-index:1; display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:10px max(32px, (100% - 816px) / 2); padding-right:max(112px, (100% - 816px) / 2); background:#fff; border-bottom:1px solid #d8dee4; }
+      button { padding:5px 12px; border:1px solid #d0d7de; border-radius:6px; background:#f6f8fa; color:#24292f; font:inherit; font-size:14px; font-weight:600; line-height:1.5; cursor:pointer; }
+      .viewer-toggle { position:fixed; top:10px; right:16px; z-index:2147483647; min-width:80px; min-height:34px; border-radius:999px; box-shadow:0 2px 8px #24292f33; }
+      button:hover:not(:disabled) { background:#eff1f3; }
+      button.primary { background:#0969da; color:#fff; border-color:#0969da; }
+      button.primary:hover:not(:disabled) { background:#075bbd; }
+      button:disabled { opacity:.55; cursor:default; }
+      .viewer-status { color:#57606a; font-size:14px; overflow-wrap:anywhere; }
+      .markdown-source { display:block; width:calc(100% - 64px); max-width:816px; min-height:70vh; margin:24px auto; padding:16px; resize:vertical; border:1px solid #d0d7de; border-radius:8px; background:#f6f8fa; color:#24292f; font:14px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace; }
+      [hidden] { display:none; }
       article { max-width:880px; margin:0 auto; padding:48px 32px 80px; overflow-wrap:anywhere; }
       h1,h2,h3,h4,h5,h6 { line-height:1.3; margin:1.5em 0 .6em; font-weight:650; }
       h1 { font-size:2.15rem; border-bottom:1px solid #d8dee4; padding-bottom:.3em; margin-top:0; }
@@ -53,7 +210,8 @@
       table { width:100%; border-collapse:collapse; margin:0 0 1rem; display:block; overflow:auto; }
       th,td { padding:7px 12px; border:1px solid #d0d7de; text-align:left; }
       th { font-weight:600; background:#f6f8fa; }
-      @media (max-width:600px) { article { padding:28px 18px 56px; } h1 { font-size:1.8rem; } }
+      @media (max-width:600px) { article { padding:28px 18px 56px; } .viewer-toolbar[hidden] ~ article { padding-top:56px; } h1 { font-size:1.8rem; } .viewer-toolbar { padding-left:18px; } .markdown-source { width:calc(100% - 36px); } }
+      @media print { .viewer-toolbar, .viewer-toggle { display:none; } }
     `;
     return style;
   }

@@ -1,8 +1,12 @@
 {
   "manifest_version": 3,
   "name": "Markdown Viewer",
-  "version": "1.0.0",
-  "description": "Render Markdown files as readable pages in Chrome.",
+  "version": "1.1.0",
+  "description": "Preview, edit, and save Markdown files in Chrome.",
+  "permissions": ["nativeMessaging"],
+  "background": {
+    "service_worker": "src/background.js"
+  },
   "content_scripts": [
     {
       "matches": [
